@@ -5,7 +5,6 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -66,10 +65,9 @@ import java.util.TreeMap;
  *                                when the merge cost is the smallest for both.
  *                 The previous values remain when the new Lambda is below two, or when it is the
  *                 whole history and does not exceed the current Lambda.
- *   Extraction    1. Local groups: candidate nodes that are mutual k nearest neighbors with
- *                    E_comp &gt; 0 are linked, k = ceil(sqrt(log(number of candidate nodes))). The
- *                    links are added in descending order of support, and each resulting group
- *                    has one peak of support.
+ *   Extraction    1. Local groups: two candidate nodes form one group when each is the nearest
+ *                    candidate node of the other and E_comp &gt; 0. Every other candidate node forms
+ *                    its own group.
  *                 2. Persistence: each local group and each noncandidate node is a vertex of
  *                    support M_v and external competition count E_v, with the height
  *                    h_v = sqrt(max(M_v, E_v) (M_v + E_v)). The vertices are joined into a
@@ -911,15 +909,8 @@ public class SOPPH {
             }
         }
         final int[] candidates = toArray(candidateList);
-        final boolean[][] graph = candidateGraph(candidates);
-        final int[] groups = localPhGroups(candidates, graph);
-        final int[] groupOf = new int[size];
-        Arrays.fill(groupOf, -1);
-        int groupCount = 0;
-        for (int i = 0; i < candidates.length; ++i) {
-            groupOf[candidates[i]] = groups[i];
-            groupCount = Math.max(groupCount, groups[i] + 1);
-        }
+        final int[] groupOf = localGroups(candidates);
+        final int groupCount = Arrays.stream(groupOf).max().getAsInt() + 1;
         final int[] labels = integrateGroups(groupOf, groupCount);
         numActiveNodes = 0;
         numClusters = 0;
@@ -931,44 +922,48 @@ public class SOPPH {
     }
 
     /**
-     * Reciprocal nearest neighbours among the candidates that share a competition edge. The
-     * neighbourhood is the k nearest with k = ceil(sqrt(log n)).
+     * Local group of every node, -1 for the noncandidates. Two candidates form one group when each
+     * is the nearest candidate of the other and they share a competition edge. Every other
+     * candidate forms its own group. Groups are numbered in the order of the indices of their
+     * members with the largest support.
      */
-    private boolean[][] candidateGraph(int[] candidates) {
-        final int count = candidates.length;
-        final int k = Math.min(count, (int) Math.ceil(Math.sqrt(Math.log(count))));
-        final boolean[][] knn = new boolean[count][count];
-        final double[] distances = new double[count];
-        final Integer[] order = new Integer[count];
-        for (int i = 0; i < count; ++i) {
-            for (int j = 0; j < count; ++j) {
-                distances[j] = i == j
-                    ? INF
-                    : weightedSquaredDistance(
-                        nodes[candidates[i]], nodes[candidates[j]], weights);
-                order[j] = j;
-            }
-            // stable sort: equal distances keep the order of the indices
-            Arrays.sort(order, Comparator.comparingDouble(j -> distances[j]));
-            for (int n = 0; n < k; ++n) {
-                knn[i][order[n]] = true;
+    private int[] localGroups(int[] candidates) {
+        final int[] partner = new int[size]; // nearest other candidate, -1 if none
+        Arrays.fill(partner, -1);
+        for (int a : candidates) {
+            double best = INF;
+            for (int b : candidates) {
+                if (a == b) {
+                    continue;
+                }
+                final double distance = weightedSquaredDistance(nodes[a], nodes[b], weights);
+                if (distance < best) {
+                    best = distance;
+                    partner[a] = b;
+                }
             }
         }
-        final HashMap<Integer, Integer> position = new HashMap<>();
-        for (int i = 0; i < count; ++i) {
-            position.put(candidates[i], i);
+        final int[] head = new int[size];
+        final TreeMap<Integer, Integer> number = new TreeMap<>();
+        for (int a : candidates) {
+            final int b = partner[a];
+            final boolean paired = b >= 0 && partner[b] == a
+                && edges.containsKey(key(a, b));
+            final boolean second = paired
+                && (support[b] > support[a] || (support[b] == support[a] && b < a));
+            head[a] = second ? b : a;
+            number.put(head[a], 0);
         }
-        final boolean[][] graph = new boolean[count][count];
-        for (long edge : edges.keySet()) {
-            final Integer i = position.get(first(edge));
-            final Integer j = position.get(second(edge));
-            if (i != null && j != null) {
-                final boolean mutual = knn[i][j] && knn[j][i];
-                graph[i][j] = mutual;
-                graph[j][i] = mutual;
-            }
+        int groups = 0;
+        for (Map.Entry<Integer, Integer> entry : number.entrySet()) {
+            entry.setValue(groups++);
         }
-        return graph;
+        final int[] groupOf = new int[size];
+        Arrays.fill(groupOf, -1);
+        for (int a : candidates) {
+            groupOf[a] = number.get(head[a]);
+        }
+        return groupOf;
     }
 
     private static int find(int[] root, int vertex) {
@@ -977,78 +972,6 @@ public class SOPPH {
             vertex = root[vertex];
         }
         return vertex;
-    }
-
-    /**
-     * Group the candidates around support peaks (superlevel-set PH of support). Edges are added
-     * from the highest to the lowest level. Two components join unless both peaks lie above the
-     * edge level. Equal-height plateaus join, and isolated candidates form their own groups.
-     * Groups are numbered in the order of the indices of their peaks.
-     */
-    private int[] localPhGroups(int[] candidates, boolean[][] adjacent) {
-        final int count = candidates.length;
-        final double[] height = new double[count];
-        for (int i = 0; i < count; ++i) {
-            height[i] = support[candidates[i]];
-        }
-        final List<double[]> edgeList = new ArrayList<>(); // (level, length, a, b)
-        for (int a = 0; a < count; ++a) {
-            for (int b = a + 1; b < count; ++b) {
-                if (adjacent[a][b]) {
-                    final double length = Math.sqrt(
-                        squaredDistance(nodes[candidates[a]], nodes[candidates[b]],
-                            metric));
-                    edgeList.add(new double[] {Math.min(height[a], height[b]), length, a, b});
-                }
-            }
-        }
-        edgeList.sort((x, y) -> {
-            if (x[0] != y[0]) {
-                return Double.compare(y[0], x[0]);
-            }
-            if (x[1] != y[1]) {
-                return Double.compare(x[1], y[1]);
-            }
-            if (x[2] != y[2]) {
-                return Double.compare(x[2], y[2]);
-            }
-            return Double.compare(x[3], y[3]);
-        });
-        final int[] root = new int[count];
-        final int[] mode = new int[count];
-        for (int i = 0; i < count; ++i) {
-            root[i] = i;
-            mode[i] = i;
-        }
-        for (double[] edge : edgeList) {
-            final double level = edge[0];
-            final int a = find(root, (int) edge[2]);
-            final int b = find(root, (int) edge[3]);
-            if (a == b || (height[mode[a]] > level && height[mode[b]] > level)) {
-                continue;
-            }
-            root[b] = a;
-            if (height[mode[b]] > height[mode[a]]
-                || (height[mode[b]] == height[mode[a]] && mode[b] < mode[a])) {
-                mode[a] = mode[b];
-            }
-        }
-        final List<Integer> components = new ArrayList<>();
-        for (int i = 0; i < count; ++i) {
-            if (root[i] == i) {
-                components.add(i);
-            }
-        }
-        components.sort(Comparator.comparingInt(c -> mode[c]));
-        final int[] label = new int[count];
-        for (int rank = 0; rank < components.size(); ++rank) {
-            label[components.get(rank)] = rank;
-        }
-        final int[] groups = new int[count];
-        for (int i = 0; i < count; ++i) {
-            groups[i] = label[find(root, i)];
-        }
-        return groups;
     }
 
     /** Effective number of the positive weights, rounded up. */

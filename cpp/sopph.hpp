@@ -52,10 +52,9 @@
 //                                when the merge cost is the smallest for both.
 //                 The previous values remain when the new Lambda is below two, or when it is the
 //                 whole history and does not exceed the current Lambda.
-//   Extraction    1. Local groups: candidate nodes that are mutual k nearest neighbors with
-//                    E_comp > 0 are linked, k = ceil(sqrt(log(number of candidate nodes))). The
-//                    links are added in descending order of support, and each resulting group
-//                    has one peak of support.
+//   Extraction    1. Local groups: two candidate nodes form one group when each is the nearest
+//                    candidate node of the other and E_comp > 0. Every other candidate node forms
+//                    its own group.
 //                 2. Persistence: each local group and each noncandidate node is a vertex of
 //                    support M_v and external competition count E_v, with the height
 //                    h_v = sqrt(max(M_v, E_v) (M_v + E_v)). The vertices are joined into a
@@ -99,6 +98,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -778,13 +778,8 @@ private:
                 candidates.push_back(static_cast<int>(k));
             }
         }
-        const std::vector<std::vector<bool>> graph = candidate_graph(candidates);
-        const std::vector<int> groups = local_ph_groups(candidates, graph);
-        std::vector<int> group_of(nodes_.size(), -1);
-        for (std::size_t i = 0; i < candidates.size(); ++i) {
-            group_of[candidates[i]] = groups[i];
-        }
-        const int group_count = *std::max_element(groups.begin(), groups.end()) + 1;
+        const std::vector<int> group_of = local_groups(candidates);
+        const int group_count = *std::max_element(group_of.begin(), group_of.end()) + 1;
         const std::vector<int> labels = integrate_groups(group_of, group_count);
         n_active_nodes_ = static_cast<int>(
             std::count_if(labels.begin(), labels.end(), [](int label) { return label >= 0; }));
@@ -792,46 +787,45 @@ private:
         return labels;
     }
 
-    // Reciprocal nearest neighbours among the candidates that share a competition edge.
-    // The neighbourhood is the k nearest with k = ceil(sqrt(log n)).
-    std::vector<std::vector<bool>> candidate_graph(const std::vector<int>& candidates) const {
-        const std::size_t count = candidates.size();
-        const std::size_t k = std::min(
-            count, static_cast<std::size_t>(std::ceil(std::sqrt(std::log(double(count))))));
-        std::vector<std::vector<bool>> knn(count, std::vector<bool>(count, false));
-        std::vector<double> distances(count);
-        std::vector<std::size_t> order(count);
-        for (std::size_t i = 0; i < count; ++i) {
-            for (std::size_t j = 0; j < count; ++j) {
-                distances[j] = i == j ? INF
-                                      : weighted_squared_distance(nodes_[candidates[i]],
-                                                                  nodes_[candidates[j]],
-                                                                  weights_);
-            }
-            std::iota(order.begin(), order.end(), 0);
-            std::partial_sort(order.begin(), order.begin() + k, order.end(),
-                              [&distances](std::size_t a, std::size_t b) {
-                                  return distances[a] < distances[b] ||
-                                         (distances[a] == distances[b] && a < b);
-                              });
-            for (std::size_t n = 0; n < k; ++n) {
-                knn[i][order[n]] = true;
+    // Local group of every node, -1 for the noncandidates.
+    // Two candidates form one group when each is the nearest candidate of the other and they
+    // share a competition edge. Every other candidate forms its own group. Groups are numbered
+    // in the order of the indices of their members with the largest support.
+    std::vector<int> local_groups(const std::vector<int>& candidates) const {
+        std::vector<int> partner(nodes_.size(), -1);  // nearest other candidate, -1 if none
+        for (int a : candidates) {
+            double best = INF;
+            for (int b : candidates) {
+                if (a == b) continue;
+                const double distance = weighted_squared_distance(nodes_[a], nodes_[b], weights_);
+                if (distance < best) {
+                    best = distance;
+                    partner[a] = b;
+                }
             }
         }
-        std::map<int, std::size_t> position;
-        for (std::size_t i = 0; i < count; ++i) {
-            position[candidates[i]] = i;
+        std::vector<int> head(nodes_.size(), -1);
+        std::set<int> heads;
+        for (int a : candidates) {
+            const int b = partner[a];
+            const bool paired = b >= 0 && partner[b] == a &&
+                                edges_.count({std::min(a, b), std::max(a, b)}) > 0;
+            head[a] = paired && (support_[b] > support_[a] ||
+                                 (support_[b] == support_[a] && b < a))
+                          ? b
+                          : a;
+            heads.insert(head[a]);
         }
-        std::vector<std::vector<bool>> graph(count, std::vector<bool>(count, false));
-        for (const auto& edge : edges_) {
-            const auto a = position.find(edge.first.first);
-            const auto b = position.find(edge.first.second);
-            if (a != position.end() && b != position.end()) {
-                const std::size_t i = a->second, j = b->second;
-                graph[i][j] = graph[j][i] = knn[i][j] && knn[j][i];
-            }
+        std::vector<int> number(nodes_.size(), -1);
+        int groups = 0;
+        for (int h : heads) {
+            number[h] = groups++;
         }
-        return graph;
+        std::vector<int> group_of(nodes_.size(), -1);
+        for (int a : candidates) {
+            group_of[a] = number[head[a]];
+        }
+        return group_of;
     }
 
     static int find(std::vector<int>& root, int vertex) {
@@ -840,72 +834,6 @@ private:
             vertex = root[vertex];
         }
         return vertex;
-    }
-
-    // Group the candidates around support peaks (superlevel-set PH of support).
-    // Edges are added from the highest to the lowest level. Two components join unless both
-    // peaks lie above the edge level. Equal-height plateaus join, and isolated candidates
-    // form their own groups. Groups are numbered in the order of the indices of their peaks.
-    std::vector<int> local_ph_groups(const std::vector<int>& candidates,
-                                     const std::vector<std::vector<bool>>& adjacent) const {
-        const int count = static_cast<int>(candidates.size());
-        std::vector<double> height(count);
-        for (int i = 0; i < count; ++i) {
-            height[i] = support_[candidates[i]];
-        }
-        struct Edge {
-            double level, length;
-            int a, b;
-        };
-        std::vector<Edge> edges;
-        for (int a = 0; a < count; ++a) {
-            for (int b = a + 1; b < count; ++b) {
-                if (adjacent[a][b]) {
-                    edges.push_back({std::min(height[a], height[b]),
-                                     std::sqrt(squared_distance(nodes_[candidates[a]],
-                                                                nodes_[candidates[b]],
-                                                                metric_)),
-                                     a, b});
-                }
-            }
-        }
-        std::sort(edges.begin(), edges.end(), [](const Edge& x, const Edge& y) {
-            if (x.level != y.level) return x.level > y.level;
-            if (x.length != y.length) return x.length < y.length;
-            if (x.a != y.a) return x.a < y.a;
-            return x.b < y.b;
-        });
-        std::vector<int> root(count), mode(count);
-        std::iota(root.begin(), root.end(), 0);
-        std::iota(mode.begin(), mode.end(), 0);
-        for (const Edge& edge : edges) {
-            const int a = find(root, edge.a), b = find(root, edge.b);
-            if (a == b || (height[mode[a]] > edge.level && height[mode[b]] > edge.level)) {
-                continue;
-            }
-            root[b] = a;
-            if (height[mode[b]] > height[mode[a]] ||
-                (height[mode[b]] == height[mode[a]] && mode[b] < mode[a])) {
-                mode[a] = mode[b];
-            }
-        }
-        std::vector<int> components;
-        for (int i = 0; i < count; ++i) {
-            if (root[i] == i) {
-                components.push_back(i);
-            }
-        }
-        std::sort(components.begin(), components.end(),
-                  [&mode](int x, int y) { return mode[x] < mode[y]; });
-        std::vector<int> label(count, -1);
-        for (std::size_t rank = 0; rank < components.size(); ++rank) {
-            label[components[rank]] = static_cast<int>(rank);
-        }
-        std::vector<int> groups(count);
-        for (int i = 0; i < count; ++i) {
-            groups[i] = label[find(root, i)];
-        }
-        return groups;
     }
 
     // Effective number of the positive weights, rounded up.

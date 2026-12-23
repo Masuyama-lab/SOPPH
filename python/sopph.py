@@ -52,10 +52,9 @@ How it works (one sample x at a time, in the notation of the paper)
                                when the merge cost is the smallest for both.
                 The previous values remain when the new Lambda is below two, or when it is the
                 whole history and does not exceed the current Lambda.
-  Extraction    1. Local groups: candidate nodes that are mutual k nearest neighbors with
-                   E_comp > 0 are linked, k = ceil(sqrt(log(number of candidate nodes))). The
-                   links are added in descending order of support, and each resulting group
-                   has one peak of support.
+  Extraction    1. Local groups: two candidate nodes form one group when each is the nearest
+                   candidate node of the other and E_comp > 0. Every other candidate node forms
+                   its own group.
                 2. Persistence: each local group and each noncandidate node is a vertex of
                    support M_v and external competition count E_v, with the height
                    h_v = sqrt(max(M_v, E_v) (M_v + E_v)). The vertices are joined into a
@@ -162,60 +161,18 @@ def _mean_tree_edge(distances):
 # ----------------------------------------------------------------------------------------------
 # Cluster extraction by persistent homology
 # ----------------------------------------------------------------------------------------------
-def _mutual_knn(points, scale):
-    """Reciprocal k-nearest-neighbour graph with k = ceil(sqrt(log n)), built in row blocks."""
+def _nearest(points, scale):
+    """Index of the nearest other point of every point, computed in row blocks."""
     count = points.shape[0]
-    k = int(np.ceil(np.sqrt(np.log(count))))
-    knn = np.zeros((count, count), dtype=bool)
-    rows = np.arange(count)
+    nearest = np.empty(count, dtype=np.intp)
     workspace = np.empty((min(DISTANCE_BLOCK_ROWS, count), count), dtype=np.float64)
     for start in range(0, count, DISTANCE_BLOCK_ROWS):
         stop = min(start + DISTANCE_BLOCK_ROWS, count)
         distances = workspace[:stop - start]
         _squared_distances(points[start:stop], points, scale, out=distances)
         distances[np.arange(stop - start), np.arange(start, stop)] = np.inf
-        nearest = np.argsort(distances, axis=1, kind="mergesort")[:, :k]
-        knn[rows[start:stop, None], nearest] = True
-    return knn & knn.T
-
-
-def _local_ph_groups(points, support, node_ids, adjacent, scale):
-    """Group the candidates around support peaks (superlevel-set PH of support).
-
-    Edges are added from the highest to the lowest level. Two components join unless both
-    peaks lie above the edge level. Equal-height plateaus join, and isolated candidates
-    form their own groups. Groups are numbered in the order of the indices of their peaks.
-    """
-    height = support
-    root = np.arange(height.size)
-    mode = np.arange(height.size)
-
-    def find(vertex):
-        while root[vertex] != vertex:
-            root[vertex] = root[root[vertex]]
-            vertex = root[vertex]
-        return vertex
-
-    adjacency = [np.flatnonzero(row) for row in adjacent]
-    edges = [
-        (min(height[a], height[b]), float(np.linalg.norm((points[a] - points[b]) / scale)),
-         a, int(b))
-        for a, neighbors in enumerate(adjacency) for b in neighbors if a < b
-    ]
-    edges.sort(key=lambda edge: (-edge[0], edge[1], node_ids[edge[2]], node_ids[edge[3]]))
-    for level, _, a, b in edges:
-        a, b = find(a), find(b)
-        if a == b or (height[mode[a]] > level and height[mode[b]] > level):
-            continue
-        root[b] = a
-        if (height[mode[b]] > height[mode[a]]
-                or (height[mode[b]] == height[mode[a]]
-                    and node_ids[mode[b]] < node_ids[mode[a]])):
-            mode[a] = mode[b]
-    components = np.flatnonzero(root == np.arange(height.size))
-    ordered = components[np.argsort(node_ids[mode[components]])]
-    label = {int(component): rank for rank, component in enumerate(ordered)}
-    return np.array([label[find(vertex)] for vertex in range(height.size)])
+        nearest[start:stop] = distances.argmin(axis=1)
+    return nearest
 
 
 def _effective_number(weights):
@@ -644,31 +601,32 @@ class SOPPH:
             raise ValueError(
                 "Cluster extraction requires a node with support greater than one."
             )
-        candidates = np.flatnonzero(candidate)
-        points = self.nodes_[candidates]
-        graph = self._candidate_graph(points, candidates)
-        support = self.support_
-        groups = _local_ph_groups(points, support[candidates], candidates, graph, self.metric_)
-        group_of = np.full(self.n_nodes_, -1, dtype=int)
-        group_of[candidates] = groups
-        labels = _integrate_groups(group_of, support, self.edge_counts_, int(groups.max()) + 1,
-                                   self.nodes_, self.metric_)
+        group_of = self._local_groups(np.flatnonzero(candidate))
+        labels = _integrate_groups(group_of, self.support_, self.edge_counts_,
+                                   int(group_of.max()) + 1, self.nodes_, self.metric_)
         active = np.flatnonzero(labels >= 0)
         self.n_clusters_ = int(labels.max()) + 1
         self.n_active_nodes_ = int(active.size)
         return self.nodes_[active], labels[active]
 
-    def _candidate_graph(self, points, candidates):
-        """Reciprocal nearest neighbours among the candidates that share a competition edge."""
-        geometric = _mutual_knn(points, self.metric_)
-        position = {int(node): index for index, node in enumerate(candidates)}
-        learned = np.zeros_like(geometric)
-        for left, right in self.edge_counts_:
-            i, j = position.get(left), position.get(right)
-            if i is not None and j is not None:
-                learned[i, j] = True
-                learned[j, i] = True
-        return geometric & learned
+    def _local_groups(self, candidates):
+        """Local group of every node, -1 for the noncandidates.
+
+        Two candidates form one group when each is the nearest candidate of the other and they
+        share a competition edge. Every other candidate forms its own group. Groups are numbered
+        in the order of the indices of their members with the largest support.
+        """
+        nearest = candidates[_nearest(self.nodes_[candidates], self.metric_)]
+        partner = dict(zip(candidates.tolist(), nearest.tolist()))
+        head = {}
+        for a, b in partner.items():
+            paired = a != b and partner[b] == a and (min(a, b), max(a, b)) in self.edge_counts_
+            head[a] = min((a, b), key=lambda i: (-self.support_[i], i)) if paired else a
+        number = {h: g for g, h in enumerate(sorted(set(head.values())))}
+        group_of = np.full(self.n_nodes_, -1, dtype=int)
+        for a, h in head.items():
+            group_of[a] = number[h]
+        return group_of
 
     # ------------------------------------------------------------------------------------------
     # Node storage

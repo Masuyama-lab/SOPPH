@@ -98,10 +98,10 @@ Output of `mainSOPPH.py --setting both` (mean ± standard deviation over 30 tria
 
 | Dataset | Setting | Nodes | Clusters | ARI | AMI |
 | --- | --- | --- | --- | --- | --- |
-| Iris | Nonstationary | 20.8 ± 3.2 | 4.1 ± 0.9 | 0.722 ± 0.076 | 0.760 ± 0.050 |
-| Iris | Stationary | 11.4 ± 2.7 | 2.4 ± 0.5 | 0.617 ± 0.076 | 0.734 ± 0.039 |
-| OptDigits | Nonstationary | 179.7 ± 11.6 | 15.8 ± 0.7 | 0.811 ± 0.025 | 0.862 ± 0.012 |
-| OptDigits | Stationary | 125.6 ± 7.1 | 12.3 ± 0.8 | 0.816 ± 0.029 | 0.854 ± 0.013 |
+| Iris | Nonstationary | 20.8 ± 3.2 | 4.8 ± 1.1 | 0.669 ± 0.078 | 0.727 ± 0.050 |
+| Iris | Stationary | 11.4 ± 2.7 | 3.1 ± 0.3 | 0.730 ± 0.082 | 0.771 ± 0.061 |
+| OptDigits | Nonstationary | 179.7 ± 11.6 | 23.3 ± 1.3 | 0.694 ± 0.029 | 0.814 ± 0.010 |
+| OptDigits | Stationary | 125.6 ± 7.0 | 17.5 ± 0.8 | 0.764 ± 0.030 | 0.831 ± 0.012 |
 
 The main programs of all three versions read Iris from `datasets/iris.csv`. To use OptDigits, comment out the lines that set the Iris file and uncomment the lines that set `optdigits.csv`, near the top of each main program. The C++ and Java programs run the same evaluations as the Python scripts.
 
