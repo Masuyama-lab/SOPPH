@@ -1,0 +1,5 @@
+__pycache__/
+*.class
+cpp/main_sopph
+cpp/main_sopph_heldout
+.DS_Store
